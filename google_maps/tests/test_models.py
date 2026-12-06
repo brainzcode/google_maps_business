@@ -48,7 +48,8 @@ class TestBusiness:
         expected_keys = {
             "name", "category", "address", "phone", "website",
             "rating", "reviews", "price_level", "hours", "plus_code",
-            "latitude", "longitude", "status", "email", "service_options", "url",
+            "latitude", "longitude", "status", "email", "emails_all",
+            "email_source_url", "service_options", "url",
         }
         assert set(d.keys()) == expected_keys
 

@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(PYTHONPATH=. /Users/sam/miniconda3/bin/python /private/tmp/claude-501/-Users-sam-Desktop-projects-seo-google-maps-business/a125f60c-87b9-427c-9eb9-01863e3c633b/scratchpad/verify_api.py)",
+      "Bash(node --check web/app.js)",
+      "Bash(/Users/sam/miniconda3/envs/google/bin/python -)",
+      "Bash(node -e \"try{require.resolve\\('jsdom'\\);console.log\\('jsdom available'\\)}catch\\(e\\){console.log\\('jsdom NOT available'\\)}\")",
+      "Bash(node /private/tmp/claude-501/-Users-sam-Desktop-projects-seo-google-maps-business/a125f60c-87b9-427c-9eb9-01863e3c633b/scratchpad/verify_frontend.js)",
+      "Bash(PYTHONPATH=. /Users/sam/miniconda3/bin/python /private/tmp/claude-501/-Users-sam-Desktop-projects-seo-google-maps-business/a125f60c-87b9-427c-9eb9-01863e3c633b/scratchpad/verify_dedup.py)"
+    ]
+  }
+}

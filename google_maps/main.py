@@ -29,10 +29,46 @@ from google_maps.browser import launch, relaunch
 from google_maps.config import ScraperConfig
 from google_maps.export import export
 from google_maps.proxy import Proxy, ProxyPool, parse_proxy_string
-from google_maps.scraper import BlockDetected, SEARCHBOX, scrape_query
-from google_maps.utils import build_maps_url, clean_filename
+from google_maps.scraper import BlockDetected, SEARCHBOX, clear_search, scrape_query
+from google_maps.utils import build_maps_url, clean_filename, human_delay
 
 logger = logging.getLogger(__name__)
+
+# Name of the resume manifest written into the output directory.
+DONE_FILE = "_completed.txt"
+
+
+class _DoneLog:
+    """Append-only record of finished queries, so --resume can skip them.
+
+    A 1000-query run takes hours; without this, any interruption means starting
+    over. One query per line, flushed immediately so a hard kill still leaves an
+    accurate record.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._lock = asyncio.Lock()
+
+    @staticmethod
+    def load(path: str) -> set[str]:
+        if not os.path.isfile(path):
+            return set()
+        with open(path, encoding="utf-8") as f:
+            return {line.strip() for line in f if line.strip()}
+
+    async def mark(self, query: str) -> None:
+        async with self._lock:
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(query + "\n")
+                f.flush()
+
+
+def _opt(args: argparse.Namespace, name: str, default):
+    """Read an optional arg, tolerating namespaces that predate the flag."""
+    value = getattr(args, name, None)
+    return default if value is None else value
 
 
 def parse_args() -> argparse.Namespace:
@@ -62,8 +98,8 @@ examples:
     p.add_argument(
         "-c", "--concurrency",
         type=int,
-        default=1,
-        help="parallel workers (default: 1; >1 REQUIRES --proxy-file or --proxies with >= concurrency entries)",
+        default=0,
+        help="parallel workers (default: auto — one per proxy, or 1 with no proxies)",
     )
 
     proxies = p.add_argument_group("proxy options (combine any of these)")
@@ -80,6 +116,13 @@ examples:
     )
     proxies.add_argument("--proxy-max-failures", type=int, default=3, help="consecutive failures before cooldown (default: 3)")
     proxies.add_argument("--proxy-cooldown", type=float, default=300.0, help="cooldown seconds for failed proxies (default: 300)")
+
+    pacing = p.add_argument_group("pacing / long-run options")
+    pacing.add_argument("--query-delay-min", type=int, default=15_000, help="min ms a worker waits between queries (default: 15000)")
+    pacing.add_argument("--query-delay-max", type=int, default=45_000, help="max ms a worker waits between queries (default: 45000)")
+    pacing.add_argument("--max-query-attempts", type=int, default=3, help="attempts per query before giving up (default: 3)")
+    pacing.add_argument("--retry-cooldown", type=float, default=180.0, help="seconds to wait between retry passes (default: 180)")
+    pacing.add_argument("--resume", action="store_true", help=f"skip queries already listed in <output>/{DONE_FILE}")
 
     p.add_argument("--retries", type=int, default=3, help="max retries per listing (default: 3)")
     p.add_argument("-v", "--verbose", action="store_true", help="enable debug logging")
@@ -104,7 +147,11 @@ def build_config(args: argparse.Namespace) -> ScraperConfig:
         zoom=args.zoom,
         headless=args.headless,
         locale=args.lang,
-        concurrency=max(1, int(args.concurrency)),
+        concurrency=max(0, int(_opt(args, "concurrency", 0))),
+        query_delay_min=int(_opt(args, "query_delay_min", 15_000)),
+        query_delay_max=int(_opt(args, "query_delay_max", 45_000)),
+        max_query_attempts=int(_opt(args, "max_query_attempts", 3)),
+        retry_pass_cooldown_sec=float(_opt(args, "retry_cooldown", 180.0)),
         proxy=single_proxy,
         proxies=inline,
         proxy_file=proxy_file,
@@ -242,11 +289,18 @@ def _print_query_result(worker_id: int, query: str, results, config: ScraperConf
 
 async def _worker(
     worker_id: int,
-    queue: "asyncio.Queue[str]",
+    queue: "asyncio.Queue[tuple[str, int]]",
     pool: Optional[ProxyPool],
     config: ScraperConfig,
+    failed: list[tuple[str, int]],
+    done_log: "_DoneLog",
 ) -> None:
-    """Worker loop: pull queries off the queue, scrape, export, repeat."""
+    """Worker loop: pull queries off the queue, scrape, export, repeat.
+
+    Holds one browser (and one proxy) for its whole life, pacing itself between
+    queries. Queries it could not finish because of a block are appended to
+    ``failed`` for a later retry pass instead of being dropped.
+    """
     current: Optional[Proxy] = pool.next() if pool else None
     pw, browser, context = await launch(config, proxy=current)
     page = await context.new_page()
@@ -282,15 +336,26 @@ async def _worker(
             logger.error("[w%d] Maps failed to load after exhausting proxies", worker_id)
             return
 
+        first = True
         while True:
             try:
-                query = queue.get_nowait()
+                query, attempt = queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
 
             try:
+                # Throttle between queries on the same proxy. This is the main
+                # anti-ban lever on long runs — skipped before the first query
+                # so workers start immediately.
+                if not first:
+                    pause = human_delay(config.query_delay_min, config.query_delay_max) / 1000
+                    logger.info("[w%d] cooling down %.0fs", worker_id, pause)
+                    await asyncio.sleep(pause)
+                first = False
+
                 print(f"  [w{worker_id}] start: {query}")
                 results = None
+                blocked = False
                 for tries in range(2):
                     try:
                         results = await scrape_query(page, query, config)
@@ -300,22 +365,28 @@ async def _worker(
                     except BlockDetected as e:
                         logger.warning("[w%d] Block during '%s': %s", worker_id, query, e)
                         if pool is None or current is None or tries == 1:
-                            print(f"  [w{worker_id}] blocked: {query}")
+                            blocked = True
                             break
                         pool.mark_bad(current, str(e))
                         current = pool.next()
                         browser, context = await relaunch(pw, browser, config, current)
                         page = await context.new_page()
                         if not await _load_maps(page, config):
+                            blocked = True
                             break
 
-                _print_query_result(worker_id, query, results, config)
+                if blocked:
+                    # Hand it back for a later pass on a rested proxy rather
+                    # than dropping it.
+                    failed.append((query, attempt))
+                    print(f"  [w{worker_id}] blocked (will retry): {query}")
+                else:
+                    _print_query_result(worker_id, query, results, config)
+                    await done_log.mark(query)
 
                 # Reset search box for next iteration
                 try:
-                    box = page.locator(SEARCHBOX)
-                    await box.click()
-                    await box.fill("")
+                    await clear_search(page)
                 except Exception:
                     await page.goto(build_maps_url(config.center, config.zoom), timeout=config.timeout_ms)
                     await page.wait_for_load_state("domcontentloaded")
@@ -330,7 +401,20 @@ async def _worker(
         await pw.stop()
 
 
-async def run(config: ScraperConfig) -> None:
+def resolve_workers(config: ScraperConfig, pool: Optional[ProxyPool], n_queries: int) -> int:
+    """How many parallel workers to run.
+
+    ``concurrency <= 0`` means auto: one worker per proxy, so the run scales to
+    whatever size pool you supply (5, 7, 10 …) with no flag to keep in sync.
+    Never more workers than queries, and never more than proxies.
+    """
+    requested = config.concurrency if config.concurrency > 0 else (pool.size if pool else 1)
+    if pool is not None:
+        requested = min(requested, pool.size)
+    return max(1, min(requested, n_queries))
+
+
+async def run(config: ScraperConfig, resume: bool = False) -> None:
     queries = config.queries()
     if not queries:
         print("Error: provide -s SEARCH or -i FILE")
@@ -339,7 +423,19 @@ async def run(config: ScraperConfig) -> None:
     pool = build_proxy_pool(config)
     validate_concurrency(config, pool)
 
-    n_workers = min(config.concurrency, len(queries))
+    done_path = os.path.join(config.output_dir, DONE_FILE)
+    done_log = _DoneLog(done_path)
+    if resume:
+        already = _DoneLog.load(done_path)
+        before = len(queries)
+        queries = [q for q in queries if q not in already]
+        if before != len(queries):
+            print(f"Resuming: skipping {before - len(queries)} already-completed queries")
+        if not queries:
+            print("Nothing left to do — every query is already in the manifest.")
+            return
+
+    n_workers = resolve_workers(config, pool, len(queries))
 
     print(f"Queries: {len(queries)} | Max/query: {config.max_results} | Format: {config.output_format}")
     print(f"Output: {config.output_dir}/ | Headless: {config.headless} | Workers: {n_workers}")
@@ -347,17 +443,46 @@ async def run(config: ScraperConfig) -> None:
         print(f"Center: {config.center} | Zoom: {config.zoom}")
     if pool is not None:
         print(f"Proxies: {pool.size} | Rotation: {config.proxy_rotation}")
+    print(
+        f"Pacing: {config.query_delay_min / 1000:.0f}-{config.query_delay_max / 1000:.0f}s between queries"
+        f" | Attempts/query: {config.max_query_attempts}"
+    )
     print()
 
-    queue: asyncio.Queue[str] = asyncio.Queue()
-    for q in queries:
-        queue.put_nowait(q)
+    pending: list[tuple[str, int]] = [(q, 1) for q in queries]
+    pass_no = 1
 
-    workers = [
-        asyncio.create_task(_worker(i + 1, queue, pool, config))
-        for i in range(n_workers)
-    ]
-    await asyncio.gather(*workers, return_exceptions=False)
+    # Blocked queries come back in a later pass, after a cooldown, so they land
+    # on a proxy that has had time to rest.
+    while pending:
+        if pass_no > 1:
+            print(f"\nRetry pass {pass_no}: {len(pending)} queries")
+
+        queue: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+        for item in pending:
+            queue.put_nowait(item)
+
+        failed: list[tuple[str, int]] = []
+        n = resolve_workers(config, pool, len(pending))
+        workers = [
+            asyncio.create_task(_worker(i + 1, queue, pool, config, failed, done_log))
+            for i in range(n)
+        ]
+        await asyncio.gather(*workers, return_exceptions=False)
+
+        retryable = [(q, a + 1) for q, a in failed if a < config.max_query_attempts]
+        for q, a in failed:
+            if a >= config.max_query_attempts:
+                print(f"  gave up after {config.max_query_attempts} attempts: {q}")
+
+        pending = retryable
+        pass_no += 1
+        if pending:
+            print(
+                f"Cooling down {config.retry_pass_cooldown_sec:.0f}s before retrying "
+                f"{len(pending)} blocked queries..."
+            )
+            await asyncio.sleep(config.retry_pass_cooldown_sec)
 
     if pool is not None:
         logger.info("Final proxy pool status: %s", pool.status())
@@ -376,7 +501,7 @@ def main() -> None:
     )
 
     config = build_config(args)
-    asyncio.run(run(config))
+    asyncio.run(run(config, resume=bool(_opt(args, "resume", False))))
 
 
 if __name__ == "__main__":

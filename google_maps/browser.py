@@ -43,6 +43,35 @@ _stealth = Stealth(
 )
 
 
+# Chromium flags applied to every launch.
+_BASE_ARGS = (
+    "--disable-blink-features=AutomationControlled",
+    "--disable-dev-shm-usage",
+    "--no-first-run",
+    "--no-default-browser-check",
+)
+
+# Extra flags required only when routing through a proxy:
+#   --disable-quic   QUIC/HTTP3 runs over UDP and bypasses HTTP proxies
+#                    entirely, so requests silently leak past the proxy.
+#   --disable-http2  HTTP/2 multiplexing breaks against many proxies, showing up
+#                    as ERR_TUNNEL_CONNECTION_FAILED / hung connections.
+# They're deliberately NOT applied on the direct path: forcing HTTP/1.1 to
+# Google is itself a bot signal, so we only pay that cost when a proxy needs it.
+_PROXY_ARGS = (
+    "--disable-http2",
+    "--disable-quic",
+)
+
+
+def _build_launch_args(proxy: Optional[Proxy]) -> list[str]:
+    """Chromium args for this launch. Single source of truth for launch/relaunch."""
+    args = list(_BASE_ARGS)
+    if proxy is not None:
+        args.extend(_PROXY_ARGS)
+    return args
+
+
 async def launch(
     config: ScraperConfig,
     proxy: Optional[Proxy] = None,
@@ -55,19 +84,15 @@ async def launch(
         - realistic viewport with slight random variation
         - optional proxy routing (credentials kept out of URL)
         - disabled Blink automation flags
+
+    When a proxy is supplied, HTTP/2 and QUIC are disabled and certificate
+    errors are tolerated so plain HTTP (and TLS-terminating) proxies work.
     """
     pw = await async_playwright().start()
 
-    launch_args = [
-        "--disable-blink-features=AutomationControlled",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ]
-
     launch_kwargs: dict = {
         "headless": config.headless,
-        "args": launch_args,
+        "args": _build_launch_args(proxy),
     }
 
     if proxy is not None:
@@ -75,12 +100,22 @@ async def launch(
         logger.info("Routing through proxy %s", proxy)
 
     browser = await pw.chromium.launch(**launch_kwargs)
-    context = await _new_context(browser, config)
+    context = await _new_context(browser, config, proxied=proxy is not None)
     return pw, browser, context
 
 
-async def _new_context(browser: Browser, config: ScraperConfig) -> BrowserContext:
-    """Create a fresh stealth context on an already-launched browser."""
+async def _new_context(
+    browser: Browser,
+    config: ScraperConfig,
+    proxied: bool = False,
+) -> BrowserContext:
+    """Create a fresh stealth context on an already-launched browser.
+
+    ``proxied`` relaxes certificate validation. Most HTTP and rotating proxies
+    terminate TLS themselves, so their certificate does not chain to a public
+    root and every HTTPS navigation would otherwise fail with a cert error. It
+    stays strict on direct connections.
+    """
     # Slight viewport randomisation to avoid fingerprinting
     width = 1920 + random.randint(-20, 20)
     height = 1080 + random.randint(-10, 10)
@@ -92,6 +127,7 @@ async def _new_context(browser: Browser, config: ScraperConfig) -> BrowserContex
         user_agent=ua,
         java_script_enabled=True,
         timezone_id="America/Chicago",
+        ignore_https_errors=proxied,
     )
     await _stealth.apply_stealth_async(context)
     return context
@@ -113,17 +149,14 @@ async def relaunch(
     except Exception:
         pass  # already closed / crashed — not fatal
 
-    launch_args = [
-        "--disable-blink-features=AutomationControlled",
-        "--disable-dev-shm-usage",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ]
-    launch_kwargs: dict = {"headless": config.headless, "args": launch_args}
+    launch_kwargs: dict = {
+        "headless": config.headless,
+        "args": _build_launch_args(proxy),
+    }
     if proxy is not None:
         launch_kwargs["proxy"] = proxy.as_playwright_dict()
         logger.info("Rotating to proxy %s", proxy)
 
     browser = await pw.chromium.launch(**launch_kwargs)
-    context = await _new_context(browser, config)
+    context = await _new_context(browser, config, proxied=proxy is not None)
     return browser, context

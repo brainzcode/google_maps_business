@@ -224,10 +224,47 @@ class TestConfigConcurrency:
         c = build_config(_args(concurrency=8))
         assert c.concurrency == 8
 
-    def test_floors_at_one(self):
+    def test_zero_means_auto(self):
+        # 0 is the CLI default and means "auto": one worker per proxy,
+        # resolved later by resolve_workers() once the pool is known.
         c = build_config(_args(concurrency=0))
-        assert c.concurrency == 1
+        assert c.concurrency == 0
 
-    def test_negative_floors_at_one(self):
+    def test_negative_clamps_to_auto(self):
         c = build_config(_args(concurrency=-3))
-        assert c.concurrency == 1
+        assert c.concurrency == 0
+
+
+class TestResolveWorkers:
+    """Worker count must scale to whatever size proxy pool is supplied."""
+
+    @staticmethod
+    def _pool(n):
+        from google_maps.proxy import ProxyPool, parse_proxy_string
+        return ProxyPool([parse_proxy_string(f"http://1.1.1.{i}:8080") for i in range(n)])
+
+    @pytest.mark.parametrize("n_proxies", [1, 2, 5, 7, 10, 25])
+    def test_auto_uses_one_worker_per_proxy(self, n_proxies):
+        from google_maps.main import resolve_workers
+        cfg = build_config(_args(concurrency=0))
+        assert resolve_workers(cfg, self._pool(n_proxies), n_queries=1000) == n_proxies
+
+    def test_auto_without_pool_is_serial(self):
+        from google_maps.main import resolve_workers
+        cfg = build_config(_args(concurrency=0))
+        assert resolve_workers(cfg, None, n_queries=1000) == 1
+
+    def test_never_exceeds_query_count(self):
+        from google_maps.main import resolve_workers
+        cfg = build_config(_args(concurrency=0))
+        assert resolve_workers(cfg, self._pool(10), n_queries=3) == 3
+
+    def test_explicit_concurrency_capped_by_pool(self):
+        from google_maps.main import resolve_workers
+        cfg = build_config(_args(concurrency=99))
+        assert resolve_workers(cfg, self._pool(5), n_queries=1000) == 5
+
+    def test_explicit_concurrency_below_pool_is_respected(self):
+        from google_maps.main import resolve_workers
+        cfg = build_config(_args(concurrency=3))
+        assert resolve_workers(cfg, self._pool(10), n_queries=1000) == 3

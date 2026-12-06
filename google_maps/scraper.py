@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
+from typing import Any, Callable, Optional
+from urllib.parse import quote
 
-from playwright.async_api import Page, Locator
+from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PwTimeout
 
 from google_maps.config import ScraperConfig
@@ -21,12 +24,48 @@ from google_maps.utils import (
 
 logger = logging.getLogger(__name__)
 
+# ── Progress reporting ──────────────────────────────────────────────────────
+# An optional callback that receives structured progress events. Passing one is
+# purely additive: when ``on_event`` is ``None`` (the default and the CLI's
+# behaviour) nothing changes. The FastAPI layer uses it to stream live updates.
+EventCallback = Optional[Callable[[dict], None]]
+
+
+def _emit(on_event: EventCallback, **payload: Any) -> None:
+    """Fire a progress event, swallowing any callback error.
+
+    Progress reporting must never break a scrape, so a misbehaving callback is
+    logged at debug level and otherwise ignored.
+    """
+    if on_event is None:
+        return
+    try:
+        on_event(payload)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("progress callback raised", exc_info=True)
+
+
 # ── Selectors (with fallbacks) ──────────────────────────────────────────────
 
-LISTING = 'a[href*="https://www.google.com/maps/place"]'
+LISTING = 'a[href*="/maps/place/"].hfpxzc'
 FEED = 'div[role="feed"]'
-SEARCHBOX = 'input[name="q"]'
+# Feed-scoped place links. The bare LISTING selector also matches the place
+# links Google injects into the detail panel once a listing is opened, which
+# would inflate/reorder a positional (nth-based) collection and cause the same
+# business to be clicked repeatedly. Scoping to the feed keeps the set stable.
+FEED_LISTING = f'{FEED} {LISTING}'
+# Maps can briefly retain a hidden, stale omnibox during a rerender. Restricting
+# the locator to the visible combobox prevents Playwright strict/actionability
+# errors when more than one input[name=q] exists in the DOM.
+SEARCHBOX = 'input[name="q"][role="combobox"]:visible'
 END_TEXT = "You've reached the end of the list"
+
+# Per-listing navigation budget. Kept well under the page-level timeout so a
+# dead/slow listing fails fast instead of burning the full retry allowance.
+LISTING_NAV_TIMEOUT_MS = 20_000
+# Hard ceiling around all retries for one listing. Without this, several slow
+# navigations plus backoff can make extraction look frozen for minutes.
+LISTING_EXTRACTION_TIMEOUT_SEC = 60
 
 # Each field has a primary selector and optional fallbacks
 FIELD_SELECTORS: dict[str, list[str]] = {
@@ -81,6 +120,44 @@ _BLOCK_MARKERS = (
 
 class BlockDetected(Exception):
     """Raised when Google serves a captcha or 'unusual traffic' page."""
+
+
+class QueryLoadError(Exception):
+    """Raised when Maps never renders a result or an explicit empty state."""
+
+
+class ListingExtractionError(Exception):
+    """Raised when a listing cannot be safely completed within its watchdog."""
+
+
+def _is_network_navigation_error(error: BaseException) -> bool:
+    message = str(error).lower()
+    return any(marker in message for marker in (
+        "err_internet_disconnected", "err_network_changed", "err_name_not_resolved",
+        "err_connection_timed_out", "err_timed_out", "network is unreachable",
+        "temporary failure in name resolution", "nodename nor servname",
+    ))
+
+
+def search_box(page: Page):
+    """Return the currently visible Maps omnibox as a single locator."""
+    return page.locator(SEARCHBOX).first
+
+
+async def clear_search(page: Page) -> None:
+    """Clear the actionable Maps omnibox."""
+    box = search_box(page)
+    await box.wait_for(state="visible", timeout=10_000)
+    await box.fill("")
+
+
+async def submit_search(page: Page, query: str) -> None:
+    """Fill and submit a query through the exact actionable omnibox."""
+    box = search_box(page)
+    await box.wait_for(state="visible", timeout=15_000)
+    await box.fill(query)
+    await page.wait_for_timeout(human_delay(200, 500))
+    await box.press("Enter")
 
 
 # ── Low-level page helpers ──────────────────────────────────────────────────
@@ -236,21 +313,55 @@ async def extract_business(page: Page, config: ScraperConfig) -> Business:
 
 # ── Scrolling ───────────────────────────────────────────────────────────────
 
-async def scroll_listings(page: Page, target: int, config: ScraperConfig) -> list[Locator]:
-    """Scroll the results feed until we have enough listings or hit the end."""
+async def scroll_listings(
+    page: Page,
+    target: int,
+    config: ScraperConfig,
+    on_event: EventCallback = None,
+) -> list[str]:
+    """Scroll the results feed and return the unique place URLs to extract.
+
+    Returns a deduplicated list of ``/maps/place`` hrefs (in feed order, capped
+    at ``target``). Returning stable hrefs — rather than positional locators —
+    lets the caller re-find each card by URL, so opening one listing's detail
+    panel can never shift which card the next click lands on.
+    """
     prev_count = 0
     stale_cycles = 0
+    # target <= 0 means unlimited: keep scrolling until Google says we've hit the
+    # end of the list (or the feed stops growing).
+    unlimited = target <= 0
 
     while True:
-        # Hover over feed to ensure scroll targets it
+        # Scroll the actual results container. A page-level wheel can miss the
+        # pane when Maps overlays/re-renders it, especially in headless mode.
         feed = page.locator(FEED)
+        scrolled = False
         if await feed.count() > 0:
             try:
-                await feed.hover()
+                await feed.first.evaluate("el => el.scrollBy(0, 5000)")
+                scrolled = True
             except Exception:
                 pass
-
-        await page.mouse.wheel(0, 5000)
+        if not scrolled:
+            try:
+                article = page.locator('div[role="article"]').first
+                await article.evaluate("""el => {
+                    let node = el;
+                    while (node && node !== document.body) {
+                        if (node.scrollHeight > node.clientHeight) {
+                            node.scrollBy(0, 5000);
+                            return;
+                        }
+                        node = node.parentElement;
+                    }
+                    window.scrollBy(0, 5000);
+                }""")
+                scrolled = True
+            except Exception:
+                pass
+        if not scrolled:
+            await page.mouse.wheel(0, 5000)
 
         # Human-like wait between scrolls
         delay = human_delay(config.scroll_delay_min, config.scroll_delay_max)
@@ -258,7 +369,7 @@ async def scroll_listings(page: Page, target: int, config: ScraperConfig) -> lis
 
         current_count = await page.locator(LISTING).count()
 
-        if current_count >= target:
+        if not unlimited and current_count >= target:
             logger.info("Target reached: %d listings", current_count)
             break
 
@@ -275,42 +386,69 @@ async def scroll_listings(page: Page, target: int, config: ScraperConfig) -> lis
         else:
             stale_cycles = 0
 
+        if current_count != prev_count:
+            _emit(on_event, type="scroll", found=current_count, target=target)
         prev_count = current_count
         sys.stdout.write(f"\r  Scrolling... {current_count} listings")
         sys.stdout.flush()
 
     print()  # newline after progress
-    links = await page.locator(LISTING).all()
 
-    # Filter out sponsored listings — they have a "Sponsored" span inside the parent
-    organic: list[Locator] = []
-    for link in links:
-        parent = link.locator("xpath=..")
+    # Collect place links scoped to the feed so detail-panel links can never
+    # interfere, and dedupe by href so each business is opened exactly once.
+    scope = FEED_LISTING if await page.locator(FEED).count() > 0 else LISTING
+    anchors = await page.locator(scope).all()
+
+    seen: set[str] = set()
+    hrefs: list[str] = []
+    sponsored = 0
+    for anchor in anchors:
         try:
+            href = await anchor.get_attribute("href")
+        except Exception:
+            href = None
+        if not href:
+            continue
+        base = href.split("?")[0]
+        if base in seen:
+            continue
+
+        # Filter out sponsored listings — they carry a "Sponsored" span nearby.
+        try:
+            parent = anchor.locator("xpath=..")
             is_sponsored = await parent.locator('span:has-text("Sponsored")').count() > 0
         except Exception:
             is_sponsored = False
-        if not is_sponsored:
-            organic.append(parent)
-        if len(organic) >= target:
+        if is_sponsored:
+            sponsored += 1
+            continue
+
+        seen.add(base)
+        hrefs.append(href)
+        if not unlimited and len(hrefs) >= target:
             break
 
-    if len(organic) < len(links):
-        logger.info("Filtered %d sponsored listings", len(links) - len(organic))
+    dupes = len(anchors) - len(hrefs) - sponsored
+    logger.info(
+        "Collected %d unique listings (%d duplicate, %d sponsored skipped)",
+        len(hrefs), max(0, dupes), sponsored,
+    )
+    # Align the "found" counter with what will actually be extracted.
+    _emit(on_event, type="scroll", found=len(hrefs), target=target)
 
-    return organic
+    return hrefs
 
 
 # ── Single listing extraction with retry ────────────────────────────────────
 
 async def _extract_one(
     page: Page,
-    listing: Locator,
+    href: str,
     index: int,
     total: int,
     config: ScraperConfig,
 ) -> Business | None:
-    """Click a listing, wait for detail panel, and extract. Returns None on failure."""
+    """Open a listing by its href and extract it. Returns None on failure."""
 
     @retry(
         max_attempts=config.max_retries,
@@ -318,13 +456,18 @@ async def _extract_one(
         max_delay=config.retry_max_delay,
         retryable=(Exception,),
     )
-    async def _click_and_extract() -> Business:
-        await listing.click()
+    async def _open_and_extract() -> Business:
+        # Navigate straight to the place URL rather than hunting for its card in
+        # the feed. Once a detail panel is open the feed is covered/re-rendered,
+        # so its anchors stop being actionable and clicks hang until timeout.
+        # Going directly is immune to that, to feed virtualisation, and to the
+        # list scrolling back to the top between listings.
+        await page.goto(href, timeout=LISTING_NAV_TIMEOUT_MS, wait_until="domcontentloaded")
         try:
             await page.wait_for_selector("h1", state="attached", timeout=8000)
         except PwTimeout:
             pass
-        # Human-like delay after clicking
+        # Human-like delay after opening
         delay = human_delay(config.min_action_delay, config.max_action_delay)
         await page.wait_for_timeout(delay)
         if await detect_block(page):
@@ -332,45 +475,74 @@ async def _extract_one(
         return await extract_business(page, config)
 
     try:
-        b = await _click_and_extract()
+        b = await _open_and_extract()
         return b
     except RetryExhausted as e:
         logger.error("[%d/%d] Gave up after %d retries: %s", index, total, config.max_retries, e.last_error)
         if isinstance(e.last_error, BlockDetected):
             raise e.last_error
-        return None
+        if _is_network_navigation_error(e.last_error):
+            # Do not silently skip the rest of a query during an outage. Let the
+            # orchestrator verify host connectivity and requeue the whole query.
+            raise e.last_error
+        raise ListingExtractionError(
+            f"listing {index}/{total} failed after {config.max_retries} attempts: {e.last_error}"
+        ) from e
 
 
 # ── Scrape one query ────────────────────────────────────────────────────────
 
-async def scrape_query(page: Page, query: str, config: ScraperConfig) -> BusinessList:
+async def scrape_query(
+    page: Page,
+    query: str,
+    config: ScraperConfig,
+    on_event: EventCallback = None,
+) -> BusinessList:
     """Execute one search query and return all extracted businesses.
 
     Raises :class:`BlockDetected` if Google serves a captcha — the caller can
     then rotate proxies and retry.
+
+    ``on_event`` is an optional callback that receives structured progress
+    dictionaries (``{"type": "phase" | "scroll" | "item" | "query_done", ...}``)
+    as the scrape unfolds. It defaults to ``None``, in which case the scrape
+    behaves exactly as before.
     """
     results = BusinessList()
 
-    # Type the query with a human-like delay
-    box = page.locator(SEARCHBOX)
-    await box.click()
-    await box.fill(query)
-    await page.wait_for_timeout(human_delay(200, 500))
-    await page.keyboard.press("Enter")
+    _emit(on_event, type="phase", phase="searching", message=f'searching "{query}"', query=query)
+
+    # Submit against the one visible combobox. Maps may retain hidden stale
+    # inputs during rerenders, so a bare input[name=q] locator is unsafe.
+    await submit_search(page, query)
 
     # Wait for listings to appear — try the feed/listing selector first,
     # fall back to h1 for single-result pages
     try:
-        await page.wait_for_selector(LISTING, timeout=15000)
+        await page.wait_for_selector(f"{LISTING}, h1", timeout=20_000)
     except PwTimeout:
-        # Maybe a single-result page (no feed, just a detail panel)
+        if await detect_block(page):
+            raise BlockDetected(f"blocked while searching '{query}'")
+
+        # The form submission occasionally disappears during a Maps rerender.
+        # Retry once through Google's stable search URL before classifying it.
+        direct_url = f"https://www.google.com/maps/search/{quote(query, safe='')}"
+        logger.warning("Result UI did not appear for %r; retrying via direct search URL", query)
+        _emit(on_event, type="log", level="warn", message="result UI missing — retrying through direct Maps URL")
+        await page.goto(direct_url, timeout=config.timeout_ms, wait_until="domcontentloaded")
         try:
-            await page.wait_for_selector("h1", timeout=5000)
-        except PwTimeout:
+            await page.wait_for_selector(f"{LISTING}, h1", timeout=20_000)
+        except PwTimeout as e:
             if await detect_block(page):
-                raise BlockDetected(f"blocked while searching '{query}'")
-            logger.warning("No results found for '%s'", query)
-            return results
+                raise BlockDetected(f"blocked while searching '{query}'") from e
+            empty = page.get_by_text("No results found", exact=False)
+            if await empty.count() > 0:
+                logger.info("Google explicitly reported no results for %r", query)
+                _emit(on_event, type="query_done", count=0, message="Google explicitly reported no results")
+                return results
+            raise QueryLoadError(
+                f"no listings, detail heading, empty-state, or block page appeared for {query!r}"
+            ) from e
 
     await page.wait_for_timeout(config.page_load_wait)
 
@@ -381,25 +553,74 @@ async def scrape_query(page: Page, query: str, config: ScraperConfig) -> Busines
     if await page.locator(FEED).count() == 0 and await page.locator(LISTING).count() == 0:
         if await page.locator("h1").count() > 0:
             logger.info("Single result detected")
+            _emit(on_event, type="phase", phase="extracting", total=1, message="extracting 1 listing")
             b = await extract_business(page, config)
-            results.add(b)
+            added = results.add(b)
+            if b.is_valid:
+                _emit(on_event, type="item", index=1, total=1, status="added" if added else "duplicate", business=b.to_dict())
+            _emit(on_event, type="query_done", count=len(results))
             return results
 
     # Multiple results — scroll then extract each
-    listings = await scroll_listings(page, config.max_results, config)
+    _emit(on_event, type="phase", phase="scrolling", message="scrolling the results feed")
+    listings = await scroll_listings(page, config.max_results, config, on_event=on_event)
     total = len(listings)
+    _emit(on_event, type="phase", phase="extracting", total=total, message=f"extracting {total} listings")
 
-    for i, listing in enumerate(listings):
-        b = await _extract_one(page, listing, i + 1, total, config)
+    for i, href in enumerate(listings):
+        logger.info("[%d/%d] opening listing", i + 1, total)
+        try:
+            b = await asyncio.wait_for(
+                _extract_one(page, href, i + 1, total, config),
+                timeout=LISTING_EXTRACTION_TIMEOUT_SEC,
+            )
+        except BlockDetected:
+            # A captcha is a whole-query failure — let the caller rotate proxy.
+            raise
+        except Exception as e:
+            # A real network outage must pause and requeue the whole query, so
+            # those propagate untouched. Every other per-listing failure — a dead
+            # card, the extraction watchdog, an odd detail page — is isolated to
+            # that one listing: record it and move on. One bad card must never
+            # discard the rest of the query's results.
+            if _is_network_navigation_error(e):
+                raise
+            if isinstance(e, asyncio.TimeoutError):
+                logger.error(
+                    "[%d/%d] listing extraction exceeded %ds: %s",
+                    i + 1, total, LISTING_EXTRACTION_TIMEOUT_SEC, href,
+                )
+                print(f"  [{i + 1}/{total}] error: extraction timed out")
+                _emit(on_event, type="item", index=i + 1, total=total, status="error",
+                      error=f"listing timed out after {LISTING_EXTRACTION_TIMEOUT_SEC}s")
+            else:
+                logger.warning("[%d/%d] listing skipped after failure: %s", i + 1, total, e)
+                print(f"  [{i + 1}/{total}] error: {type(e).__name__}")
+                _emit(on_event, type="item", index=i + 1, total=total, status="error",
+                      error=f"{type(e).__name__}: {e}")
+            continue
         if b is None:
             print(f"  [{i + 1}/{total}] error: extraction failed")
+            _emit(on_event, type="item", index=i + 1, total=total, status="error")
             continue
 
         if b.is_valid:
             added = results.add(b)
             tag = "+" if added else "skip (dup)"
             print(f"  [{i + 1}/{total}] {tag}: {b.name}")
+            _emit(
+                on_event,
+                type="item",
+                index=i + 1,
+                total=total,
+                status="added" if added else "duplicate",
+                business=b.to_dict(),
+            )
         else:
+            # A listing that loads but yields no name is a dead card, not a query
+            # failure — skip it and keep going with the rest.
             print(f"  [{i + 1}/{total}] skip: no name found")
+            _emit(on_event, type="item", index=i + 1, total=total, status="invalid")
 
+    _emit(on_event, type="query_done", count=len(results))
     return results

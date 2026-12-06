@@ -95,7 +95,8 @@ class TestExport:
         expected_cols = {
             "name", "category", "address", "phone", "website",
             "rating", "reviews", "price_level", "hours", "plus_code",
-            "latitude", "longitude", "status", "email", "service_options", "url",
+            "latitude", "longitude", "status", "email", "emails_all",
+            "email_source_url", "service_options", "url",
         }
         assert set(df.columns) == expected_cols
 

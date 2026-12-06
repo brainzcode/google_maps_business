@@ -14,6 +14,8 @@ class ScraperConfig:
     # Search
     query: str = ""
     input_file: str = ""
+    # Max listings to pull per query. 0 (or negative) means unlimited — scroll
+    # until Google reports the end of the list.
     max_results: int = 100
 
     # Output
@@ -52,13 +54,30 @@ class ScraperConfig:
     scroll_delay_max: int = 3500
     page_load_wait: int = 2500
 
+    # Cooldown a worker takes between consecutive queries on the same proxy.
+    # This is the main throttle for long runs: at the default 15-45s a worker
+    # averages roughly one search every two minutes including scrape time,
+    # which keeps a static residential IP well under Google's radar.
+    query_delay_min: int = 15_000
+    query_delay_max: int = 45_000
+
+    # How many times a query may be re-attempted after a block. Retries happen
+    # in a later pass, so the query lands on a different (rested) proxy.
+    max_query_attempts: int = 3
+
+    # Pause between retry passes, giving blocked proxies time to cool off.
+    retry_pass_cooldown_sec: float = 180.0
+
     # Retry
     max_retries: int = 3
     retry_base_delay: float = 1.0  # seconds
     retry_max_delay: float = 30.0  # seconds
 
-    # Scroll stale threshold — stop after this many scroll cycles with no new results
-    scroll_stale_limit: int = 5
+    # Scroll stale threshold — stop after this many scroll cycles with no new
+    # results. Set generously: on a slow proxy a fresh batch of lazy-loaded
+    # listings may not paint within a couple of scroll waits, and giving up too
+    # early silently truncates denser queries and makes run-to-run counts noisy.
+    scroll_stale_limit: int = 8
 
     # User agents to rotate through
     user_agents: tuple[str, ...] = field(default_factory=lambda: (

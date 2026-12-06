@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 132" width="460" height="132" role="img" aria-label="pindrop logo">
+  <!-- premium monochrome lockup: pin-drop mark + wordmark, on dark -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c1c1c"/>
+      <stop offset="1" stop-color="#0a0a0a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- mark tile -->
+  <rect x="20" y="26" width="80" height="80" rx="24" fill="url(#tile)"/>
+  <rect x="20.75" y="26.75" width="78.5" height="78.5" rx="23.25" fill="none" stroke="#ffffff" stroke-opacity="0.16"/>
+  <path fill="#ffffff" fill-rule="evenodd"
+        d="M60 42 C50.9 42 43.5 49.3 43.5 58.3 C43.5 70 58 87.6 59.2 89 A1.1 1.1 0 0 0 60.8 89 C62 87.6 76.5 70 76.5 58.3 C76.5 49.3 69.1 42 60 42 Z M60 52.2 A6.1 6.1 0 1 1 60 64.4 A6.1 6.1 0 1 1 60 52.2 Z"/>
+
+  <!-- wordmark -->
+  <text x="124" y="80" font-family="'Readex Pro', -apple-system, 'Segoe UI', sans-serif"
+        font-size="52" font-weight="600" letter-spacing="-2.1" fill="#ffffff">pindrop</text>
+  <text x="126" y="103" font-family="'Geist Mono', ui-monospace, monospace"
+        font-size="13" letter-spacing="0.5" fill="#ffffff" fill-opacity="0.45">google maps · business intel</text>
+</svg>

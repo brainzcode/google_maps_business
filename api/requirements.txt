@@ -1,0 +1,6 @@
+# pindrop API — installs on top of google_maps/requirements.txt
+# (playwright, playwright-stealth, pandas, openpyxl are required by the scraper)
+fastapi
+uvicorn[standard]
+sse-starlette
+pydantic

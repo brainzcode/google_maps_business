@@ -17,5 +17,15 @@ __pycache__/
 # Scrape outputs
 output/
 
+# Saved results (keep the folder, ignore its contents)
+data/*
+!data/.gitkeep
+
+# Proxy lists and query lists — contain credentials / job inputs, never commit
+proxies.txt
+*.proxies
+proxies*.txt
+queries*.txt
+
 # Content drafts
 content/

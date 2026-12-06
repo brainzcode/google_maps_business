@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pindrop — google maps business scraper</title>
+  <meta name="description" content="pindrop pulls every business off google maps — name, phone, website, rating and more — in one clean sweep." />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Readex+Pro:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ambient background layers -->
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <!-- floating glass nav -->
+  <nav class="nav">
+    <a class="brand" href="/" aria-label="pindrop home">
+      <span class="brand__mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20">
+          <path fill="currentColor" fill-rule="evenodd" d="M12 2 C8.13 2 5 5.13 5 9 C5 14.05 10.28 20.4 11.5 21.82 A0.66 0.66 0 0 0 12.5 21.82 C13.72 20.4 19 14.05 19 9 C19 5.13 15.87 2 12 2 Z M12 6.4 A2.6 2.6 0 1 1 12 11.6 A2.6 2.6 0 1 1 12 6.4 Z" />
+        </svg>
+      </span>
+      <span class="brand__word">pindrop</span>
+    </a>
+    <div class="nav__right">
+      <span class="nav__status" id="apiStatus" title="api status">
+        <span class="dot"></span><span class="nav__status-text">connecting</span>
+      </span>
+      <a class="ghostbtn nav__docs" href="/docs" target="_blank" rel="noopener">api docs</a>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <!-- hero + search -->
+    <section class="hero" id="hero">
+      <p class="eyebrow">google maps · business intelligence</p>
+      <h1 class="hero__title">find every business<br /><span class="dim">on the map.</span></h1>
+      <p class="hero__sub">type a search the way you would in google maps. pindrop opens a stealth browser, scrolls the results, and pulls the details for every listing — live.</p>
+
+      <div class="search">
+        <!-- mode tabs -->
+        <div class="tabs" role="tablist" aria-label="scrape mode">
+          <button class="tab active" id="tabSingle" type="button" role="tab" data-tab="single" aria-selected="true">single</button>
+          <button class="tab" id="tabBatch" type="button" role="tab" data-tab="batch" aria-selected="false">batch</button>
+          <button class="tab" id="tabRuns" type="button" role="tab" data-tab="runs" aria-selected="false">runs</button>
+        </div>
+
+        <!-- SINGLE -->
+        <form class="panel" id="scrapeForm" data-panel="single" autocomplete="off">
+          <div class="search__bar">
+            <span class="search__icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                <circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.2-3.2"></path>
+              </svg>
+            </span>
+            <input class="search__input" id="queryInput" name="query" type="text" placeholder="plumbers in chicago" maxlength="200" required />
+            <button class="primary" id="scrapeBtn" type="submit">scrape</button>
+          </div>
+        </form>
+
+        <!-- BATCH -->
+        <div class="panel" id="batchPanel" data-panel="batch" hidden>
+          <div class="notice">
+            <span class="notice__mark" aria-hidden="true">!</span>
+            <p><b>one worker per proxy, working through the queue.</b> give it any number of proxies and any number of queries — it runs as many browsers as you have proxies, paces each one between searches, and retries anything google blocks on a rested proxy.</p>
+          </div>
+
+          <label class="field">
+            <span class="field__label">queries <span class="opt">one per line (or comma-separated)</span></span>
+            <textarea class="text area" id="batchQueries" rows="5" placeholder="plumbers in chicago&#10;family lawyers in los angeles&#10;dentists in miami"></textarea>
+          </label>
+
+          <label class="field">
+            <span class="field__label">proxies <span class="opt">one per line · http://user:pass@host:port</span></span>
+            <textarea class="text area mono" id="batchProxies" rows="4" placeholder="http://user:pass@host1:8080&#10;http://user:pass@host2:8080&#10;http://user:pass@host3:8080"></textarea>
+          </label>
+
+          <div class="batchbar">
+            <span class="batchcount" id="batchCount"><b>0</b> queries · <b>0</b> proxies</span>
+            <button class="primary" id="batchBtn" type="button" disabled>run batch</button>
+          </div>
+        </div>
+
+        <!-- RUNS — everything stored in the database -->
+        <div class="panel" id="runsPanel" data-panel="runs" hidden>
+          <div class="runsbar">
+            <span class="runsbar__label" id="runsCount">loading runs…</span>
+            <button class="ghostbtn ghostbtn--sm" id="runsRefresh" type="button">refresh</button>
+          </div>
+          <div class="runslist" id="runsList"></div>
+        </div>
+
+        <!-- shared options -->
+        <div class="search__meta">
+          <button class="ghostbtn ghostbtn--sm" id="optionsToggle" type="button" aria-expanded="false">
+            options<span class="chev" aria-hidden="true">⌄</span>
+          </button>
+          <span class="search__hint" id="resultsHint">up to <b>50</b> businesses per query</span>
+        </div>
+
+        <div class="options" id="optionsPanel" hidden>
+          <div class="options__grid">
+            <label class="field field--wide">
+              <span class="field__label">results per query <span class="opt">0 = unlimited (scrape until the end of the list)</span></span>
+              <div class="limitrow">
+                <input class="text limitinput" id="maxResults" type="number" min="0" step="1" value="50" />
+                <button class="ghostbtn ghostbtn--sm" id="unlimitedBtn" type="button">unlimited</button>
+              </div>
+            </label>
+
+            <label class="field">
+              <span class="field__label">zoom<b id="zoomLabel">14</b></span>
+              <input class="range" id="zoom" type="range" min="3" max="20" step="1" value="14" />
+            </label>
+
+            <label class="field">
+              <span class="field__label">language</span>
+              <div class="select">
+                <select id="lang">
+                  <option value="en">english</option>
+                  <option value="es">español</option>
+                  <option value="fr">français</option>
+                  <option value="de">deutsch</option>
+                  <option value="it">italiano</option>
+                  <option value="pt">português</option>
+                  <option value="nl">nederlands</option>
+                </select>
+              </div>
+            </label>
+
+            <label class="field">
+              <span class="field__label">map centre <span class="opt">optional</span></span>
+              <input class="text" id="center" type="text" placeholder="40.71,-74.00" />
+            </label>
+
+            <label class="field field--wide field--single" id="proxyField">
+              <span class="field__label">proxy <span class="opt">optional · single search only</span></span>
+              <input class="text" id="proxy" type="text" placeholder="http://user:pass@host:port" />
+            </label>
+
+            <label class="check field--wide">
+              <input type="checkbox" id="headless" checked />
+              <span class="check__box" aria-hidden="true"></span>
+              <span class="check__text">run headless <span class="opt">uncheck to watch the browser work</span></span>
+            </label>
+
+            <label class="check field--wide">
+              <input type="checkbox" id="enrichEmails" />
+              <span class="check__box" aria-hidden="true"></span>
+              <span class="check__text">find emails <span class="opt">after scraping, visit each website to pull a contact email</span></span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- run / results -->
+    <section class="run" id="runSection" hidden>
+      <div class="run__head">
+        <div class="phase" id="phasePill">
+          <span class="phase__dot"></span>
+          <span class="phase__label" id="phaseLabel">starting</span>
+        </div>
+        <div class="run__meta">
+          <span class="run__query" id="runQuery"></span>
+          <span class="run__timer" id="runTimer">0.0s</span>
+        </div>
+        <div class="run__actions">
+          <button class="ghostbtn ghostbtn--sm" id="cancelBtn" type="button">cancel</button>
+          <button class="ghostbtn ghostbtn--sm" id="newBtn" type="button" hidden>new search</button>
+        </div>
+      </div>
+
+      <div class="progress" id="progress">
+        <div class="progress__fill" id="progressFill"></div>
+      </div>
+
+      <div class="counters" id="counters">
+        <span class="counter" id="cQueriesWrap" hidden><b id="cQueries">0</b>queries done</span>
+        <span class="counter"><b id="cFound">0</b>found</span>
+        <span class="counter"><b id="cExtracted">0</b>processed</span>
+        <span class="counter"><b id="cSaved">0</b>unique saved</span>
+        <span class="counter"><b id="cTarget">0</b>target</span>
+      </div>
+
+      <!-- live worker status (batch only) — one chip per proxy -->
+      <div class="querystrip" id="queryStrip" hidden></div>
+
+      <!-- stats -->
+      <div class="stats" id="stats" hidden>
+        <div class="stat"><span class="stat__num" id="sTotal">0</span><span class="stat__label">businesses</span></div>
+        <div class="stat"><span class="stat__num" id="sPhone">0</span><span class="stat__label">with phone</span></div>
+        <div class="stat"><span class="stat__num" id="sSite">0</span><span class="stat__label">with website</span></div>
+        <div class="stat"><span class="stat__num" id="sEmail">0</span><span class="stat__label">with email</span></div>
+        <div class="stat"><span class="stat__num" id="sRating">—</span><span class="stat__label">avg rating</span></div>
+      </div>
+
+      <!-- export bar -->
+      <div class="exportbar" id="exportbar" hidden>
+        <span class="exportbar__label">download</span>
+        <button class="ghostbtn" data-fmt="csv" type="button">csv</button>
+        <button class="ghostbtn" data-fmt="xlsx" type="button">xlsx</button>
+        <button class="ghostbtn" data-fmt="json" type="button">json</button>
+        <span class="exportbar__div" aria-hidden="true"></span>
+        <button class="ghostbtn ghostbtn--accent" id="enrichBtn" type="button" title="visit each business website to find a contact email">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 4h16v16H4z"></path><path d="M4 7l8 6 8-6"></path>
+          </svg>
+          <span class="btnlabel">find emails</span>
+        </button>
+        <span class="exportbar__div" aria-hidden="true"></span>
+        <button class="ghostbtn ghostbtn--accent exportbar__save" id="saveBtn" type="button">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12"></path><path d="M7 10l5 5 5-5"></path><path d="M5 20h14"></path>
+          </svg>
+          <span class="btnlabel">save to /data</span>
+        </button>
+      </div>
+
+      <!-- results table -->
+      <div class="tablecard" id="tableCard" hidden>
+        <div class="tablenote" id="tableNote" hidden></div>
+        <div class="table-scroll">
+          <table class="results" id="resultsTable">
+            <thead>
+              <tr>
+                <th class="col-idx">#</th>
+                <th class="col-q">query</th>
+                <th>business</th>
+                <th>category</th>
+                <th class="num">rating</th>
+                <th class="num">reviews</th>
+                <th>phone</th>
+                <th>website</th>
+                <th>email</th>
+                <th>address</th>
+              </tr>
+            </thead>
+            <tbody id="resultsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- empty state -->
+      <div class="empty" id="emptyState" hidden>
+        <p>no businesses came back for this search.</p>
+        <span>try a broader phrase, a different area, or a lower zoom.</span>
+      </div>
+
+      <!-- activity log -->
+      <details class="activity" id="activity">
+        <summary>activity log</summary>
+        <div class="activity__body" id="activityBody"></div>
+      </details>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>pindrop</span>
+    <span class="foot__dim">local scraping tool · use responsibly and within google's terms</span>
+  </footer>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

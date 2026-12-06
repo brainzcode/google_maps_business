@@ -22,6 +22,11 @@ class Business:
     longitude: Optional[float] = None
     status: str = ""
     email: str = ""
+    # Populated by website email-enrichment (google_maps.email_enrich): the best
+    # contact email is mirrored into ``email`` above; these carry the full set
+    # and where it was found, for auditability.
+    emails_all: str = ""
+    email_source_url: str = ""
     service_options: str = ""
     url: str = ""
 
